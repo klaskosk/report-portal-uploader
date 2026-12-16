@@ -15,7 +15,7 @@ func TestPrepareXML_goldenTransforms(t *testing.T) {
 
 	input := []byte(`<testsuites>
   <testsuite name="Suite" timestamp=" " time="1,234">
-    <testcase classname="C" name="N" time="0">
+    <testcase classname="C" name="N" timestamp="" time="1,234.5">
       <failure type="T" message="M"/>
       <property name="long-name-` + strings.Repeat("x", 140) + `" value="v"/>
       <property name="ok" value="` + strings.Repeat("y", 140) + `"/>
@@ -30,10 +30,77 @@ func TestPrepareXML_goldenTransforms(t *testing.T) {
 	text := string(output)
 	require.Contains(t, text, `name="C.N"`, "expected concat char applied after truncation order")
 	require.Contains(t, text, "T:\n\nM", "expected failure body populated")
-	require.Contains(t, text, `time="1234"`, "expected comma removed from time attribute")
-	require.NotContains(t, text, `timestamp=" "`, "expected empty timestamp removed")
+	require.Contains(t, text, `time="1234"`, "expected comma removed from suite time")
+	require.Contains(t, text, `time="1234.5"`, "expected comma removed from testcase time")
+	require.NotContains(t, text, `timestamp=`, "expected blank timestamps removed")
 	require.NotContains(t, text, "Empty", "expected empty nested suite removed")
 	require.NotEmpty(t, warnings, "expected truncation warnings")
+}
+
+func TestPrepareXML_sanitizesBlankTestcaseAttributes(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name     string
+		input    string
+		testcase string
+		warnings []string
+	}{
+		{
+			name:     "empty time",
+			input:    `<testsuite name="S"><testcase name="N" classname="C" time=""/></testsuite>`,
+			testcase: `<testcase name="N" classname="C" time="0">`,
+			warnings: []string{`Replacing empty testcase time with "0"`},
+		},
+		{
+			name:     "empty classname",
+			input:    `<testsuite name="S"><testcase name="N" classname=""/></testsuite>`,
+			testcase: `<testcase name="N" classname="S">`,
+			warnings: []string{`Replacing empty testcase classname with "S"`},
+		},
+		{
+			name:     "empty suite name",
+			input:    `<testsuite name=""><testcase name="N" classname=""/></testsuite>`,
+			testcase: `<testcase name="N" classname="unclassified">`,
+			warnings: []string{`Replacing empty testcase classname with "unclassified"`},
+		},
+		{
+			name:     "unnamed nested suite",
+			input:    `<testsuite name="Outer"><testsuite><testcase name="N" classname=""/></testsuite></testsuite>`,
+			testcase: `<testcase name="N" classname="unclassified">`,
+			warnings: []string{`Replacing empty testcase classname with "unclassified"`},
+		},
+		{
+			name:     "no suite",
+			input:    `<testsuites name="Root"><testcase name="N" classname=""/></testsuites>`,
+			testcase: `<testcase name="N" classname="unclassified">`,
+			warnings: []string{`Replacing empty testcase classname with "unclassified"`},
+		},
+		{
+			name:     "whitespace only",
+			input:    `<testsuite name=" &#x9;"><testcase name="N" classname=" &#x9;" time=" &#x9;"/></testsuite>`,
+			testcase: `<testcase name="N" classname="unclassified" time="0">`,
+			warnings: []string{
+				`Replacing empty testcase classname with "unclassified"`,
+				`Replacing empty testcase time with "0"`,
+			},
+		},
+		{
+			name:     "comma only time",
+			input:    `<testsuite name="S"><testcase name="N" time=","/></testsuite>`,
+			testcase: `<testcase name="N" time="0">`,
+			warnings: []string{`Replacing empty testcase time with "0"`},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			output, warnings, err := send.PrepareXML([]byte(test.input), "")
+			require.NoError(t, err, "expected XML preparation to succeed")
+			require.Contains(t, string(output), test.testcase, "expected sanitized testcase")
+			require.Equal(t, test.warnings, warnings.Messages(), "expected a warning for each replacement")
+		})
+	}
 }
 
 func TestBuildTestCaseIndex_attachmentPaths(t *testing.T) {

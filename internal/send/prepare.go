@@ -93,7 +93,7 @@ func PrepareXML(input []byte, concatChar string) ([]byte, WarningList, error) {
 		return nil, warnings, err
 	}
 
-	normalizeTimestamps(doc)
+	normalizeResultAttributes(doc, "", &warnings)
 	populateFailureBodies(doc)
 	truncateProperties(doc, &warnings)
 
@@ -458,12 +458,18 @@ func hasAnyTestcase(node *xunit.Node) bool {
 	return containsValidTestcase(node)
 }
 
-func normalizeTimestamps(node *xunit.Node) {
+// normalizeResultAttributes sanitizes suite and testcase attributes before import.
+func normalizeResultAttributes(node *xunit.Node, suiteName string, warnings *WarningList) {
 	if node == nil || node.Skip {
 		return
 	}
 
-	if node.Name.Local == xmlTestsuite || node.Name.Local == xmlTestcase {
+	isTestcase := node.Name.Local == xmlTestcase
+	if node.Name.Local == xmlTestsuite {
+		suiteName = xunit.AttrValue(node.Attrs, "name")
+	}
+
+	if node.Name.Local == xmlTestsuite || isTestcase {
 		filtered := node.Attrs[:0]
 		for _, attr := range node.Attrs {
 			switch attr.Name.Local {
@@ -473,6 +479,19 @@ func normalizeTimestamps(node *xunit.Node) {
 				}
 			case "time":
 				attr.Value = strings.ReplaceAll(attr.Value, ",", "")
+				if isTestcase && strings.TrimSpace(attr.Value) == "" {
+					attr.Value = "0"
+					warnings.Add("prepare", `Replacing empty testcase time with "0"`)
+				}
+			case "classname":
+				if isTestcase && strings.TrimSpace(attr.Value) == "" {
+					attr.Value = suiteName
+					if strings.TrimSpace(attr.Value) == "" {
+						attr.Value = "unclassified"
+					}
+
+					warnings.Add("prepare", fmt.Sprintf("Replacing empty testcase classname with %q", attr.Value))
+				}
 			}
 
 			filtered = append(filtered, attr)
@@ -482,7 +501,7 @@ func normalizeTimestamps(node *xunit.Node) {
 	}
 
 	for _, child := range node.Children {
-		normalizeTimestamps(child)
+		normalizeResultAttributes(child, suiteName, warnings)
 	}
 }
 
