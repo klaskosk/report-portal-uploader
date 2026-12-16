@@ -67,8 +67,14 @@ func TestPrepareXML_sanitizesBlankTestcaseAttributes(t *testing.T) {
 		{
 			name:     "unnamed nested suite",
 			input:    `<testsuite name="Outer"><testsuite><testcase name="N" classname=""/></testsuite></testsuite>`,
-			testcase: `<testcase name="N" classname="unclassified">`,
-			warnings: []string{`Replacing empty testcase classname with "unclassified"`},
+			testcase: `<testcase name="N" classname="Outer">`,
+			warnings: []string{`Replacing empty testcase classname with "Outer"`},
+		},
+		{
+			name:     "blank nested suite name",
+			input:    `<testsuite name="Outer"><testsuite name=" "><testcase name="N" classname=""/></testsuite></testsuite>`,
+			testcase: `<testcase name="N" classname="Outer">`,
+			warnings: []string{`Replacing empty testcase classname with "Outer"`},
 		},
 		{
 			name:     "no suite",
@@ -98,7 +104,12 @@ func TestPrepareXML_sanitizesBlankTestcaseAttributes(t *testing.T) {
 			output, warnings, err := send.PrepareXML([]byte(test.input), "")
 			require.NoError(t, err, "expected XML preparation to succeed")
 			require.Contains(t, string(output), test.testcase, "expected sanitized testcase")
-			require.Equal(t, test.warnings, warnings.Messages(), "expected a warning for each replacement")
+			require.Equal(
+				t,
+				test.warnings,
+				warnings.Messages(),
+				"expected a warning for each replacement",
+			)
 		})
 	}
 }
