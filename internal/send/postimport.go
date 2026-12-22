@@ -173,14 +173,14 @@ func (api *ClientPostImportAPI) listItems(
 	filters ...item.ListTestItemsOption,
 ) ([]types.TestItemResource, error) {
 	scope := api.Client.Project(project).Items()
-	options := make([]item.ListTestItemsOption, len(filters)+2)
-	options[1] = client.WithItemPageSize(postImportItemPageSize)
-	copy(options[2:], filters)
+	options := make([]item.ListTestItemsOption, 0, len(filters)+2)
+	pageSize := client.WithItemPageSize(postImportItemPageSize)
 
 	var all []types.TestItemResource
 
 	for page := int32(0); ; page++ {
-		options[0] = client.WithItemPageNumber(page)
+		options = append(options[:0], client.WithItemPageNumber(page), pageSize)
+		options = append(options, filters...)
 
 		result, err := scope.List(ctx, options...)
 		if err != nil {
