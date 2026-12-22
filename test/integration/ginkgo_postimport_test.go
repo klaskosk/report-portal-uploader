@@ -5,12 +5,16 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/klaskosk/report-portal-cli/pkg/client"
 	"github.com/klaskosk/report-portal-cli/pkg/types"
+	"github.com/klaskosk/report-portal-uploader/internal/send"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -35,8 +39,8 @@ var _ = Describe("rpu send ginkgo post-import", func() {
 		Expect(err).NotTo(HaveOccurred(), "rpu send failed: %s", stderr)
 
 		var result struct {
-			LaunchID  int64    `json:"launchId"`
-			Warnings  []string `json:"warnings"`
+			LaunchID int64    `json:"launchId"`
+			Warnings []string `json:"warnings"`
 		}
 		err = json.Unmarshal([]byte(stdout), &result)
 		Expect(err).NotTo(HaveOccurred(), "expected JSON output")
@@ -51,8 +55,8 @@ var _ = Describe("rpu send ginkgo post-import", func() {
 		}
 
 		expected := map[string]string{
-			"[It] verifies stability under load [stability, 10001, test_id:10001]":       "INV-10001",
-			"[It] handles interface state changes [interfaces, 10002, test_id:10002]":    "INV-10002",
+			"[It] verifies stability under load [stability, 10001, test_id:10001]":      "INV-10001",
+			"[It] handles interface state changes [interfaces, 10002, test_id:10002]":   "INV-10002",
 			"[It] applies log reduction settings [log-reduction, 10003, test_id:10003]": "INV-10003",
 		}
 
@@ -74,7 +78,86 @@ var _ = Describe("rpu send ginkgo post-import", func() {
 					"expected inventory id on testcase %q", testName,
 				)
 			}
-		}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(Succeed())
+		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
+	})
+
+	It("completes post-import when launch items span multiple pages", func(ctx SpecContext) {
+		const (
+			pageSize      = 300
+			testcaseCount = 328
+			suiteName     = "Pagination Suite"
+		)
+
+		expectedNames := make([]string, 0, testcaseCount+1)
+		expectedNames = append(expectedNames, suiteName)
+
+		var junit strings.Builder
+		fmt.Fprintf(&junit,
+			`<testsuites><testsuite name="%s" tests="%d" failures="0">`, suiteName, testcaseCount,
+		)
+
+		for i := range testcaseCount {
+			name := fmt.Sprintf("pagination testcase %03d", i+1)
+			fmt.Fprintf(&junit, `<testcase classname="pagination" name="%s" time="0.001">`+
+				`<properties><property name="ci-lane" value="pagination"/></properties></testcase>`, name)
+			expectedNames = append(expectedNames, name)
+		}
+
+		junit.WriteString(`</testsuite></testsuites>`)
+
+		resultsPath := filepath.Join(GinkgoT().TempDir(), "pagination.xml")
+		err := os.WriteFile(resultsPath, []byte(junit.String()), 0o600)
+		Expect(err).NotTo(HaveOccurred(), "write JUnit fixture")
+
+		launchName := "rpu-pagination-" + uuid.NewString()
+		metadataPath := writeIntegrationMetadata(gatewayHostname(), testProject, launchName, false)
+		stdout, stderr, err := runRPU("send", "--metadata", metadataPath, "--results", resultsPath)
+		Expect(err).NotTo(HaveOccurred(), "rpu send failed: %s", stderr)
+
+		var result struct {
+			LaunchID int64    `json:"launchId"`
+			Warnings []string `json:"warnings"`
+		}
+
+		Expect(json.Unmarshal([]byte(stdout), &result)).To(Succeed(), "decode rpu send result")
+		Expect(result.LaunchID).To(BeNumerically(">", 0), "expected an imported launch ID")
+
+		for _, warning := range result.Warnings {
+			Expect(warning).NotTo(ContainSubstring("No Report Portal item matched"),
+				"expected post-import matching on every page")
+		}
+
+		items := newClient().Project(testProject).Items()
+		actualNames := make([]string, 0, len(expectedNames))
+
+		for i, wantCount := range []int{pageSize, testcaseCount + 1 - pageSize} {
+			page := i + 1
+			response, err := items.List(ctx,
+				client.WithItemLaunchID(result.LaunchID),
+				client.WithItemPageSize(pageSize),
+				client.WithItemPageNumber(int32(page)),
+				client.WithItemSort("id,asc"),
+			)
+			Expect(err).NotTo(HaveOccurred(), "fetch launch items on page %d", page)
+			Expect(response).NotTo(BeNil(), "expected a response for page %d", page)
+			Expect(response.Page).NotTo(BeNil(), "expected metadata for page %d", page)
+			Expect(
+				response.Page.Number,
+			).To(Equal(new(int64(page))), "expected server page %d", page)
+			Expect(
+				response.Page.HasNext,
+			).To(BeNil(), "expected hasNext to be absent on page %d", page)
+			Expect(response.Content).NotTo(BeNil(), "expected launch items on page %d", page)
+			Expect(*response.Content).To(HaveLen(wantCount), "expected item count on page %d", page)
+
+			for _, item := range *response.Content {
+				Expect(item.Name).NotTo(BeNil(), "expected an item name on page %d", page)
+				actualNames = append(actualNames, *item.Name)
+			}
+		}
+
+		Expect(actualNames).To(ConsistOf(expectedNames),
+			"expected the suite and all imported testcases across both pages")
 	})
 
 	It("imports system-err logs onto the testcase step", func(ctx SpecContext) {
@@ -115,36 +198,23 @@ var _ = Describe("rpu send ginkgo post-import", func() {
 				"expected It step log from system-err")
 			g.Expect(combined).To(ContainSubstring("Executing query: example_metric"),
 				"expected captured stderr output from system-err")
-		}).WithTimeout(2*time.Minute).WithPolling(2*time.Second).Should(Succeed())
+		}).WithTimeout(2 * time.Minute).WithPolling(2 * time.Second).Should(Succeed())
 	})
 })
 
-func listAllLaunchItems(ctx SpecContext, rpClient *client.Client, launchID int64) []types.TestItemResource {
+// listAllLaunchItems fetches every item in the test project's launch.
+func listAllLaunchItems(
+	ctx SpecContext,
+	rpClient *client.Client,
+	launchID int64,
+) []types.TestItemResource {
 	GinkgoHelper()
 
-	var all []types.TestItemResource
-	page := int32(0)
+	api := send.ClientPostImportAPI{Client: rpClient}
+	items, err := api.ListLaunchItems(ctx, testProject, launchID)
+	Expect(err).NotTo(HaveOccurred(), "expected launch items list")
 
-	for {
-		result, err := rpClient.Project(testProject).Items().List(
-			ctx,
-			client.WithItemLaunchID(launchID),
-			client.WithItemPageNumber(page),
-			client.WithItemPageSize(300),
-		)
-		Expect(err).NotTo(HaveOccurred(), "expected launch items list")
-		if result.Content != nil {
-			all = append(all, *result.Content...)
-		}
-
-		if result.Page == nil || result.Page.HasNext == nil || !*result.Page.HasNext {
-			break
-		}
-
-		page++
-	}
-
-	return all
+	return items
 }
 
 func findItemByName(items []types.TestItemResource, name string) *types.TestItemResource {

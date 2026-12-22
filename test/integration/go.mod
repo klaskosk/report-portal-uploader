@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/google/uuid v1.6.0
 	github.com/klaskosk/report-portal-cli/pkg v0.0.0-20261117220740-9b2ae28de65d
+	github.com/klaskosk/report-portal-uploader v0.0.0
 	github.com/onsi/ginkgo/v2 v2.28.1
 	github.com/onsi/gomega v1.39.1
 	github.com/testcontainers/testcontainers-go v0.40.0

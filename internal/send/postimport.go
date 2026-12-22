@@ -2,18 +2,24 @@ package send
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/klaskosk/report-portal-cli/pkg/client"
+	"github.com/klaskosk/report-portal-cli/pkg/client/item"
 	"github.com/klaskosk/report-portal-cli/pkg/client/log"
 	"github.com/klaskosk/report-portal-cli/pkg/types"
 )
 
-const postImportConcurrency = 10
+const (
+	postImportConcurrency  = 10
+	postImportItemPageSize = 300
+)
 
 var (
 	waitForLaunchItemsTimeout      = 2 * time.Minute
@@ -66,38 +72,12 @@ func (api *ClientPostImportAPI) ListLaunchItems(
 	project string,
 	launchID int64,
 ) ([]types.TestItemResource, error) {
-	scope := api.Client.Project(project)
-
-	var all []types.TestItemResource
-
-	page := int32(0)
-	pageSize := int32(300)
-
-	for {
-		result, err := scope.Items().List(
-			ctx,
-			client.WithItemLaunchID(launchID),
-			client.WithItemPageNumber(page),
-			client.WithItemPageSize(pageSize),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("listing launch items: %w", err)
-		}
-
-		if result == nil || result.Content == nil {
-			break
-		}
-
-		all = append(all, *result.Content...)
-
-		if result.Page == nil || result.Page.HasNext == nil || !*result.Page.HasNext {
-			break
-		}
-
-		page++
+	items, err := api.listItems(ctx, project, client.WithItemLaunchID(launchID))
+	if err != nil {
+		return nil, fmt.Errorf("listing launch items: %w", err)
 	}
 
-	return all, nil
+	return items, nil
 }
 
 // ListChildItems fetches direct children of a parent item filtered by parentId.
@@ -106,39 +86,17 @@ func (api *ClientPostImportAPI) ListChildItems(
 	project string,
 	launchID, parentID int64,
 ) ([]types.TestItemResource, error) {
-	scope := api.Client.Project(project)
-
-	var all []types.TestItemResource
-
-	page := int32(0)
-	pageSize := int32(300)
-
-	for {
-		result, err := scope.Items().List(
-			ctx,
-			client.WithItemLaunchID(launchID),
-			client.WithItemParentID(parentID),
-			client.WithItemPageNumber(page),
-			client.WithItemPageSize(pageSize),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("listing child items for parent %d: %w", parentID, err)
-		}
-
-		if result == nil || result.Content == nil {
-			break
-		}
-
-		all = append(all, *result.Content...)
-
-		if result.Page == nil || result.Page.HasNext == nil || !*result.Page.HasNext {
-			break
-		}
-
-		page++
+	items, err := api.listItems(
+		ctx,
+		project,
+		client.WithItemLaunchID(launchID),
+		client.WithItemParentID(parentID),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("listing child items for parent %d: %w", parentID, err)
 	}
 
-	return all, nil
+	return items, nil
 }
 
 // UpdateItemAttributes updates a single item with custom attributes.
@@ -208,6 +166,148 @@ func (api *ClientPostImportAPI) CreateAttachmentLogs(
 	}
 
 	return nil
+}
+
+// listItems retrieves all pages for a set of item filters.
+func (api *ClientPostImportAPI) listItems(
+	ctx context.Context,
+	project string,
+	filters ...item.ListTestItemsOption,
+) ([]types.TestItemResource, error) {
+	scope := api.Client.Project(project).Items()
+	options := make([]item.ListTestItemsOption, 0, len(filters)+3)
+	pageSize := client.WithItemPageSize(postImportItemPageSize)
+	sortByID := client.WithItemSort("id,asc")
+	pagination := itemPagination{seenIDs: make(map[int64]struct{})}
+
+	var all []types.TestItemResource
+
+	for page := int32(0); ; {
+		options = append(options[:0], client.WithItemPageNumber(page), pageSize, sortByID)
+		options = append(options, filters...)
+
+		result, err := scope.List(ctx, options...)
+		if err != nil {
+			return nil, fmt.Errorf("fetching page %d: %w", page, err)
+		}
+
+		if result == nil || result.Content == nil {
+			break
+		}
+
+		content := *result.Content
+
+		err = pagination.recordIDs(content)
+		if err != nil {
+			return nil, fmt.Errorf("fetching page %d: %w", page, err)
+		}
+
+		all = append(all, content...)
+
+		nextPage, err := pagination.nextPage(page, result.Page, len(content), len(all))
+		if err != nil {
+			return nil, fmt.Errorf("fetching page %d: %w", page, err)
+		}
+
+		if nextPage == 0 {
+			break
+		}
+
+		page = nextPage
+	}
+
+	return all, nil
+}
+
+type itemPagination struct {
+	firstPage int64
+	seenIDs   map[int64]struct{}
+}
+
+// recordIDs rejects overlapping pages before their items can inflate the count.
+func (pagination *itemPagination) recordIDs(content []types.TestItemResource) error {
+	for _, entry := range content {
+		if entry.Id == nil {
+			continue
+		}
+
+		if _, seen := pagination.seenIDs[*entry.Id]; seen {
+			return fmt.Errorf("item %d was already listed", *entry.Id)
+		}
+
+		pagination.seenIDs[*entry.Id] = struct{}{}
+	}
+
+	return nil
+}
+
+// nextPage returns zero once pagination is complete.
+func (pagination *itemPagination) nextPage(
+	requestedPage int32, metadata *types.PageMetadata, pageLength, itemsRead int,
+) (int32, error) {
+	responsePage := int64(requestedPage)
+	if metadata != nil && metadata.Number != nil {
+		responsePage = *metadata.Number
+		if requestedPage == 0 && responsePage == 1 {
+			// Report Portal treats request 0 as an alias for its first page, 1,
+			// so literal server page numbers are requested from here on.
+			// Detecting the one-based convention relies on the server echoing
+			// page.number: if number is omitted, the offset sequence asks for
+			// page 1, which a one-based server answers with its first page
+			// again, and pagination stops on the duplicate-ID guard in
+			// recordIDs instead of silently truncating the results.
+			pagination.firstPage = responsePage
+		} else if responsePage != int64(requestedPage) {
+			return 0, fmt.Errorf("server returned page %d", responsePage)
+		}
+	}
+
+	if !hasNextItemPage(metadata, responsePage-pagination.firstPage+1, pageLength, itemsRead) {
+		return 0, nil
+	}
+
+	nextPage := responsePage + 1
+	if nextPage < 1 || nextPage > math.MaxInt32 {
+		return 0, errors.New("next page exceeds supported range")
+	}
+
+	return int32(nextPage), nil
+}
+
+// hasNextItemPage uses offset totals when Report Portal omits hasNext.
+func hasNextItemPage(
+	metadata *types.PageMetadata,
+	pagesRead int64,
+	pageLength, itemsRead int,
+) bool {
+	// An empty page always ends pagination, even when hasNext is present: a
+	// server reporting hasNext alongside an empty content array would
+	// otherwise keep the loop requesting pages forever.
+	if pageLength == 0 {
+		return false
+	}
+
+	if metadata != nil && metadata.HasNext != nil {
+		return *metadata.HasNext
+	}
+
+	if metadata == nil {
+		return pageLength >= postImportItemPageSize
+	}
+
+	if metadata.TotalPages != nil {
+		return pagesRead < *metadata.TotalPages
+	}
+
+	if metadata.TotalElements != nil {
+		return int64(itemsRead) < *metadata.TotalElements
+	}
+
+	if metadata.Size != nil && *metadata.Size > 0 {
+		return int64(pageLength) >= *metadata.Size
+	}
+
+	return pageLength >= postImportItemPageSize
 }
 
 // RunPostImport applies item attributes and attachments from the TestCaseIndex.
