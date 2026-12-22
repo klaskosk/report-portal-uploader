@@ -9,11 +9,15 @@ import (
 	"time"
 
 	"github.com/klaskosk/report-portal-cli/pkg/client"
+	"github.com/klaskosk/report-portal-cli/pkg/client/item"
 	"github.com/klaskosk/report-portal-cli/pkg/client/log"
 	"github.com/klaskosk/report-portal-cli/pkg/types"
 )
 
-const postImportConcurrency = 10
+const (
+	postImportConcurrency  = 10
+	postImportItemPageSize = 300
+)
 
 var (
 	waitForLaunchItemsTimeout      = 2 * time.Minute
@@ -66,38 +70,12 @@ func (api *ClientPostImportAPI) ListLaunchItems(
 	project string,
 	launchID int64,
 ) ([]types.TestItemResource, error) {
-	scope := api.Client.Project(project)
-
-	var all []types.TestItemResource
-
-	page := int32(0)
-	pageSize := int32(300)
-
-	for {
-		result, err := scope.Items().List(
-			ctx,
-			client.WithItemLaunchID(launchID),
-			client.WithItemPageNumber(page),
-			client.WithItemPageSize(pageSize),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("listing launch items: %w", err)
-		}
-
-		if result == nil || result.Content == nil {
-			break
-		}
-
-		all = append(all, *result.Content...)
-
-		if result.Page == nil || result.Page.HasNext == nil || !*result.Page.HasNext {
-			break
-		}
-
-		page++
+	items, err := api.listItems(ctx, project, client.WithItemLaunchID(launchID))
+	if err != nil {
+		return nil, fmt.Errorf("listing launch items: %w", err)
 	}
 
-	return all, nil
+	return items, nil
 }
 
 // ListChildItems fetches direct children of a parent item filtered by parentId.
@@ -106,39 +84,17 @@ func (api *ClientPostImportAPI) ListChildItems(
 	project string,
 	launchID, parentID int64,
 ) ([]types.TestItemResource, error) {
-	scope := api.Client.Project(project)
-
-	var all []types.TestItemResource
-
-	page := int32(0)
-	pageSize := int32(300)
-
-	for {
-		result, err := scope.Items().List(
-			ctx,
-			client.WithItemLaunchID(launchID),
-			client.WithItemParentID(parentID),
-			client.WithItemPageNumber(page),
-			client.WithItemPageSize(pageSize),
-		)
-		if err != nil {
-			return nil, fmt.Errorf("listing child items for parent %d: %w", parentID, err)
-		}
-
-		if result == nil || result.Content == nil {
-			break
-		}
-
-		all = append(all, *result.Content...)
-
-		if result.Page == nil || result.Page.HasNext == nil || !*result.Page.HasNext {
-			break
-		}
-
-		page++
+	items, err := api.listItems(
+		ctx,
+		project,
+		client.WithItemLaunchID(launchID),
+		client.WithItemParentID(parentID),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("listing child items for parent %d: %w", parentID, err)
 	}
 
-	return all, nil
+	return items, nil
 }
 
 // UpdateItemAttributes updates a single item with custom attributes.
@@ -208,6 +164,75 @@ func (api *ClientPostImportAPI) CreateAttachmentLogs(
 	}
 
 	return nil
+}
+
+// listItems retrieves all pages for a set of item filters.
+func (api *ClientPostImportAPI) listItems(
+	ctx context.Context,
+	project string,
+	filters ...item.ListTestItemsOption,
+) ([]types.TestItemResource, error) {
+	scope := api.Client.Project(project).Items()
+	options := make([]item.ListTestItemsOption, len(filters)+2)
+	options[1] = client.WithItemPageSize(postImportItemPageSize)
+	copy(options[2:], filters)
+
+	var all []types.TestItemResource
+
+	for page := int32(0); ; page++ {
+		options[0] = client.WithItemPageNumber(page)
+
+		result, err := scope.List(ctx, options...)
+		if err != nil {
+			return nil, fmt.Errorf("fetching page %d: %w", page, err)
+		}
+
+		if result == nil || result.Content == nil {
+			break
+		}
+
+		content := *result.Content
+		all = append(all, content...)
+
+		if !hasNextItemPage(result.Page, page, len(content), len(all)) {
+			break
+		}
+	}
+
+	return all, nil
+}
+
+// hasNextItemPage uses offset totals when Report Portal omits hasNext.
+func hasNextItemPage(
+	metadata *types.PageMetadata,
+	pageNumber int32,
+	pageLength, itemsRead int,
+) bool {
+	if metadata != nil && metadata.HasNext != nil {
+		return *metadata.HasNext
+	}
+
+	if pageLength == 0 {
+		return false
+	}
+
+	if metadata == nil {
+		return pageLength >= postImportItemPageSize
+	}
+
+	if metadata.TotalPages != nil {
+		return int64(pageNumber)+1 < *metadata.TotalPages
+	}
+
+	if metadata.TotalElements != nil {
+		return int64(itemsRead) < *metadata.TotalElements
+	}
+
+	if metadata.Size != nil && *metadata.Size > 0 {
+		return int64(pageLength) >= *metadata.Size
+	}
+
+	return pageLength >= postImportItemPageSize
 }
 
 // RunPostImport applies item attributes and attachments from the TestCaseIndex.

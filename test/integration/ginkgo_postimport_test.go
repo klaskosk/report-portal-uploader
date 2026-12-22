@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/klaskosk/report-portal-cli/pkg/client"
 	"github.com/klaskosk/report-portal-cli/pkg/types"
+	"github.com/klaskosk/report-portal-uploader/internal/send"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -119,32 +120,15 @@ var _ = Describe("rpu send ginkgo post-import", func() {
 	})
 })
 
+// listAllLaunchItems fetches every item in the test project's launch.
 func listAllLaunchItems(ctx SpecContext, rpClient *client.Client, launchID int64) []types.TestItemResource {
 	GinkgoHelper()
 
-	var all []types.TestItemResource
-	page := int32(0)
+	api := send.ClientPostImportAPI{Client: rpClient}
+	items, err := api.ListLaunchItems(ctx, testProject, launchID)
+	Expect(err).NotTo(HaveOccurred(), "expected launch items list")
 
-	for {
-		result, err := rpClient.Project(testProject).Items().List(
-			ctx,
-			client.WithItemLaunchID(launchID),
-			client.WithItemPageNumber(page),
-			client.WithItemPageSize(300),
-		)
-		Expect(err).NotTo(HaveOccurred(), "expected launch items list")
-		if result.Content != nil {
-			all = append(all, *result.Content...)
-		}
-
-		if result.Page == nil || result.Page.HasNext == nil || !*result.Page.HasNext {
-			break
-		}
-
-		page++
-	}
-
-	return all
+	return items
 }
 
 func findItemByName(items []types.TestItemResource, name string) *types.TestItemResource {
