@@ -87,6 +87,21 @@ func TestClientPostImportAPI_paginatesItems(t *testing.T) {
 			{count: 1, metadata: &types.PageMetadata{HasNext: new(true), TotalPages: new(int64(1))}},
 			{count: 300, metadata: &types.PageMetadata{HasNext: new(false), TotalPages: new(int64(3))}},
 		}},
+		{name: "empty page stops despite hasNext", pages: []itemPage{
+			{count: 300, metadata: &types.PageMetadata{HasNext: new(true), TotalPages: new(int64(3))}},
+			{count: 0, metadata: &types.PageMetadata{HasNext: new(true), TotalPages: new(int64(3))}},
+		}},
+		{name: "one-based server omitting page number", wantError: "item 1 was already listed", pages: []itemPage{
+			{count: 300, metadata: &types.PageMetadata{TotalPages: new(int64(2))}},
+			{count: 300, firstItemID: 1, metadata: &types.PageMetadata{TotalPages: new(int64(2))}},
+		}},
+		{name: "short final page without metadata", pages: []itemPage{
+			{count: 300}, {count: 50},
+		}},
+		{name: "page number only", pageNumbers: []int{0, 2}, pages: []itemPage{
+			{count: 300, metadata: &types.PageMetadata{Number: new(int64(1))}},
+			{count: 29, metadata: &types.PageMetadata{Number: new(int64(2))}},
+		}},
 		{name: "repeated server page", pageNumbers: []int{0, 2}, wantError: "server returned page 1", pages: []itemPage{
 			oneBasedPages[0], oneBasedPages[0],
 		}},

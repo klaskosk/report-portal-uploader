@@ -249,7 +249,13 @@ func (pagination *itemPagination) nextPage(
 	if metadata != nil && metadata.Number != nil {
 		responsePage = *metadata.Number
 		if requestedPage == 0 && responsePage == 1 {
-			// Report Portal treats request 0 as an alias for its first page, 1.
+			// Report Portal treats request 0 as an alias for its first page, 1,
+			// so literal server page numbers are requested from here on.
+			// Detecting the one-based convention relies on the server echoing
+			// page.number: if number is omitted, the offset sequence asks for
+			// page 1, which a one-based server answers with its first page
+			// again, and pagination stops on the duplicate-ID guard in
+			// recordIDs instead of silently truncating the results.
 			pagination.firstPage = responsePage
 		} else if responsePage != int64(requestedPage) {
 			return 0, fmt.Errorf("server returned page %d", responsePage)
@@ -274,12 +280,15 @@ func hasNextItemPage(
 	pagesRead int64,
 	pageLength, itemsRead int,
 ) bool {
-	if metadata != nil && metadata.HasNext != nil {
-		return *metadata.HasNext
-	}
-
+	// An empty page always ends pagination, even when hasNext is present: a
+	// server reporting hasNext alongside an empty content array would
+	// otherwise keep the loop requesting pages forever.
 	if pageLength == 0 {
 		return false
+	}
+
+	if metadata != nil && metadata.HasNext != nil {
+		return *metadata.HasNext
 	}
 
 	if metadata == nil {
