@@ -2,7 +2,9 @@ package send
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -173,13 +175,15 @@ func (api *ClientPostImportAPI) listItems(
 	filters ...item.ListTestItemsOption,
 ) ([]types.TestItemResource, error) {
 	scope := api.Client.Project(project).Items()
-	options := make([]item.ListTestItemsOption, 0, len(filters)+2)
+	options := make([]item.ListTestItemsOption, 0, len(filters)+3)
 	pageSize := client.WithItemPageSize(postImportItemPageSize)
+	sortByID := client.WithItemSort("id,asc")
+	pagination := itemPagination{seenIDs: make(map[int64]struct{})}
 
 	var all []types.TestItemResource
 
-	for page := int32(0); ; page++ {
-		options = append(options[:0], client.WithItemPageNumber(page), pageSize)
+	for page := int32(0); ; {
+		options = append(options[:0], client.WithItemPageNumber(page), pageSize, sortByID)
 		options = append(options, filters...)
 
 		result, err := scope.List(ctx, options...)
@@ -192,20 +196,82 @@ func (api *ClientPostImportAPI) listItems(
 		}
 
 		content := *result.Content
+
+		err = pagination.recordIDs(content)
+		if err != nil {
+			return nil, fmt.Errorf("fetching page %d: %w", page, err)
+		}
+
 		all = append(all, content...)
 
-		if !hasNextItemPage(result.Page, page, len(content), len(all)) {
+		nextPage, err := pagination.nextPage(page, result.Page, len(content), len(all))
+		if err != nil {
+			return nil, fmt.Errorf("fetching page %d: %w", page, err)
+		}
+
+		if nextPage == 0 {
 			break
 		}
+
+		page = nextPage
 	}
 
 	return all, nil
 }
 
+type itemPagination struct {
+	firstPage int64
+	seenIDs   map[int64]struct{}
+}
+
+// recordIDs rejects overlapping pages before their items can inflate the count.
+func (pagination *itemPagination) recordIDs(content []types.TestItemResource) error {
+	for _, entry := range content {
+		if entry.Id == nil {
+			continue
+		}
+
+		if _, seen := pagination.seenIDs[*entry.Id]; seen {
+			return fmt.Errorf("item %d was already listed", *entry.Id)
+		}
+
+		pagination.seenIDs[*entry.Id] = struct{}{}
+	}
+
+	return nil
+}
+
+// nextPage returns zero once pagination is complete.
+func (pagination *itemPagination) nextPage(
+	requestedPage int32, metadata *types.PageMetadata, pageLength, itemsRead int,
+) (int32, error) {
+	responsePage := int64(requestedPage)
+	if metadata != nil && metadata.Number != nil {
+		responsePage = *metadata.Number
+		if requestedPage == 0 && responsePage == 1 {
+			// Report Portal treats request 0 as an alias for its first page, 1.
+			pagination.firstPage = responsePage
+		} else if responsePage != int64(requestedPage) {
+			return 0, fmt.Errorf("server returned page %d", responsePage)
+		}
+	}
+
+	if !hasNextItemPage(metadata, responsePage-pagination.firstPage+1, pageLength, itemsRead) {
+		return 0, nil
+	}
+
+	nextPage := responsePage + 1
+	if nextPage < 1 || nextPage > math.MaxInt32 {
+		return 0, errors.New("next page exceeds supported range")
+	}
+
+	return int32(nextPage), nil
+}
+
 // hasNextItemPage uses offset totals when Report Portal omits hasNext.
 func hasNextItemPage(
 	metadata *types.PageMetadata,
-	pageNumber int32,
+	pagesRead int64,
 	pageLength, itemsRead int,
 ) bool {
 	if metadata != nil && metadata.HasNext != nil {
@@ -221,7 +287,7 @@ func hasNextItemPage(
 	}
 
 	if metadata.TotalPages != nil {
-		return int64(pageNumber)+1 < *metadata.TotalPages
+		return pagesRead < *metadata.TotalPages
 	}
 
 	if metadata.TotalElements != nil {
