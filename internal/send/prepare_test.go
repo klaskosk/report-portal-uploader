@@ -47,6 +47,24 @@ func TestPrepareXML_sanitizesBlankTestcaseAttributes(t *testing.T) {
 		warnings []string
 	}{
 		{
+			name:     "empty name with id and classname",
+			input:    `<testsuite name="S"><testcase id="case-1" name="" classname="C"/></testsuite>`,
+			testcase: `<testcase id="case-1" name="case-1" classname="C">`,
+			warnings: []string{`Replacing empty testcase name with its id`},
+		},
+		{
+			name:     "whitespace name with id",
+			input:    `<testsuite name="S"><testcase id="case-1" name=" "/></testsuite>`,
+			testcase: `<testcase id="case-1" name="case-1">`,
+			warnings: []string{`Replacing empty testcase name with its id`},
+		},
+		{
+			name:     "missing name with id",
+			input:    `<testsuite name="S"><testcase id="case-1"/></testsuite>`,
+			testcase: `<testcase id="case-1" name="case-1">`,
+			warnings: []string{`Replacing empty testcase name with its id`},
+		},
+		{
 			name:     "empty time",
 			input:    `<testsuite name="S"><testcase name="N" classname="C" time=""/></testsuite>`,
 			testcase: `<testcase name="N" classname="C" time="0">`,
@@ -112,6 +130,23 @@ func TestPrepareXML_sanitizesBlankTestcaseAttributes(t *testing.T) {
 			)
 		})
 	}
+}
+
+func TestPrepareXML_usesIDBeforeConcatenatingClassname(t *testing.T) {
+	t.Parallel()
+
+	input := `<testsuite name="S">
+		<testcase id="case-1" name="" classname="C"/>
+		<testcase id=" " name=" "/>
+		<testcase id="case-2" name="keep"/>
+	</testsuite>`
+
+	output, warnings, err := send.PrepareXML([]byte(input), "::")
+	require.NoError(t, err, "expected XML preparation to succeed")
+	require.Contains(t, string(output), `name="C::case-1"`, "expected classname and id")
+	require.Contains(t, string(output), `name="keep"`, "expected existing name to be preserved")
+	require.Equal(t, 2, strings.Count(string(output), "<testcase "), "drop nameless case")
+	require.Len(t, warnings.Messages(), 2, "expected warnings for both repair and removal")
 }
 
 func TestBuildTestCaseIndex_attachmentPaths(t *testing.T) {

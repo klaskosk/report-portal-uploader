@@ -409,16 +409,29 @@ func findAttachmentFiles(dirNames []string, attachmentsDir string) []string {
 	return uniqueStrings(files)
 }
 
+func ensureTestcaseName(node *xunit.Node, warnings *WarningList) bool {
+	if strings.TrimSpace(xunit.AttrValue(node.Attrs, "name")) != "" {
+		return true
+	}
+
+	testcaseID := strings.TrimSpace(xunit.AttrValue(node.Attrs, "id"))
+	if testcaseID == "" {
+		return false
+	}
+
+	xunit.SetAttr(node, "name", testcaseID)
+	warnings.Add("prepare", "Replacing empty testcase name with its id")
+
+	return true
+}
+
 func removeInvalidTestcases(node *xunit.Node, warnings *WarningList, isDocumentRoot bool) error {
 	if node == nil || node.Skip {
 		return nil
 	}
 
 	if node.Name.Local == xmlTestcase {
-		id := xunit.AttrValue(node.Attrs, "id")
-
-		name := xunit.AttrValue(node.Attrs, "name")
-		if id == "" && name == "" {
+		if !ensureTestcaseName(node, warnings) {
 			node.Skip = true
 
 			warnings.Add("prepare", "Removing testcase because it has no id and name attribute")
